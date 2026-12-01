@@ -2,12 +2,14 @@ import { notifyChapterSaved } from '../realtime/rooms.js';
 import { Router } from 'express';
 import { authRequired } from '../auth.js';
 import { db, saveDb, uuid, pushChapterSnapshot } from '../db.js';
-import { projectRole, findProject, canView, canEdit } from '../access.js';
-import { generateCoachReply, extractMemory } from '../ai.js';
+import { findProject, canView, canEdit } from '../access.js';
+import { extractMemory } from '../ai.js';
+import { chapterRevision, draftSegments, readSelection } from '../writing/revisions.js';
 import { runWritingAgent } from '../agent/run.js';
 import { checkQuota, consumeQuota } from '../quota.js';
 
 const router = Router();
+const generatingReplies = new Set();
 router.use(authRequired);
 
 function ownProject(req, id) {
@@ -122,7 +124,7 @@ router.get('/:id/messages', (req, res) => {
   let list = d.messages.filter(m => m.conversation_id === c.id && m.created_at < before)
     .sort((a, b) => a.created_at.localeCompare(b.created_at))
     .slice(-limit);
-  res.json({ code: 0, data: { list, total: list.length } });
+  res.json({ code: 0, data: { list: list.map(message => ({ ...message, draft_segments: draftSegments(message) })), total: list.length } });
 });
 
 // 发送消息：返回 message 记录；SSE 通过 /stream 实时推送助手回复
@@ -131,8 +133,19 @@ router.post('/:id/messages', (req, res) => {
   const found = ownConv(req, req.params.id);
   if (!found) return res.status(404).json({ code: 40401, message: '会话不存在' });
   const c = found.c;
-  const { content, reply_as_voice, reference_doc_ids } = req.body || {};
-  if (!content || !content.trim()) return res.status(400).json({ code: 40001, message: '消息不能为空' });
+  const { content, reply_as_voice, reference_doc_ids, chapter_id, selection } = req.body || {};
+  const project = c.project_id ? ownProject(req, c.project_id) : null;
+  if (c.project_id && !project) return res.status(404).json({ code: 40401, message: '作品不存在' });
+  const chapter = chapter_id && project ? d.chapters.find(ch => ch.id === chapter_id && ch.project_id === project.id) : null;
+  if (chapter_id && !chapter) return res.status(404).json({ code: 40401, message: '当前章节不存在' });
+  let anchor;
+  if (selection) {
+    if (!chapter) return res.status(400).json({ code: 40001, message: '选段需要关联章节' });
+    const selected = readSelection(chapter.content || '', selection);
+    if (!selected || selected.text !== selection.text) return res.status(409).json({ code: 40901, message: '选段已变化，请重新选择正文' });
+    anchor = { start: selected.start, end: selected.end, revision: chapterRevision(chapter) };
+  }
+  if (typeof content !== 'string' || !content.trim()) return res.status(400).json({ code: 40001, message: '消息不能为空' });
   // 校验 @ 参考文章属于当前作品且用户可访问
   const refIds = Array.isArray(reference_doc_ids) ? reference_doc_ids.slice(0, 8) : [];
   if (refIds.length) {
@@ -151,7 +164,7 @@ router.post('/:id/messages', (req, res) => {
   consumeQuota('message', req.user.id);
   consumeQuota('message_minute', req.user.id);
   const now = new Date().toISOString();
-  const msg = { id: uuid(), conversation_id: c.id, role: 'user', content: content.trim(), reply_as_voice: !!reply_as_voice, reference_doc_ids: refIds, created_at: now };
+  const msg = { id: uuid(), conversation_id: c.id, role: 'user', content: content.trim(), reply_as_voice: !!reply_as_voice, reference_doc_ids: refIds, chapter_id: chapter?.id || null, selection: anchor, created_at: now };
   d.messages.push(msg);
   d.stats.messages_sent++;
   c.updated_at = now;
@@ -172,21 +185,42 @@ router.get('/:id/stream', (req, res) => {
   if (!found) return res.status(404).json({ code: 40401, message: '会话不存在' });
   const c = found.c;
 
+  const project = c.project_id ? ownProject(req, c.project_id) : null;
+  if (c.project_id && !project) return res.status(404).json({ code: 40401, message: '作品不存在' });
+  const thread = d.messages.filter(m => m.conversation_id === c.id).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const turn = req.query.message_id
+    ? thread.find(m => m.id === req.query.message_id && m.role === 'user')
+    : thread.findLast(m => m.role === 'user');
+  if (!turn) return res.status(404).json({ code: 40401, message: '消息不存在' });
+  const existing = thread.find(m => m.role === 'assistant' && m.response_to === turn.id);
+  if (generatingReplies.has(turn.id)) return res.status(409).json({ code: 40901, message: '这条消息正在生成回复' });
+  const chapter = turn.chapter_id && project
+    ? d.chapters.find(ch => ch.id === turn.chapter_id && ch.project_id === project.id)
+    : null;
+  if (!existing && turn.chapter_id && !chapter) return res.status(404).json({ code: 40401, message: '发起时的章节已不存在' });
+  const selection = turn.selection && chapter && chapterRevision(chapter) === turn.selection.revision
+    ? readSelection(chapter.content || '', turn.selection)
+    : null;
+  if (!existing && turn.selection && !selection) return res.status(409).json({ code: 40901, message: '选段所在章节已修改，请重新发起' });
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
-
   const send = (event, data) => {
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
-  // 历史会话按创建/切换时的人设快照渲染，人设后续编辑不回改旧会话（人设一致性 §7）
+  if (existing) {
+    send('text_delta', { delta: existing.content });
+    send('text_done', { message_id: existing.id, reply_type: existing.reply_type, source: existing.source, message: { ...existing, draft_segments: draftSegments(existing) } });
+    send('done', {});
+    return res.end();
+  }
+  generatingReplies.add(turn.id);
   const persona = c.persona_snapshot || d.personas.find(p => p.id === c.persona_id) || null;
   const voice = d.voices.find(v => v.id === c.voice_profile_id) || null;
-  const project = c.project_id ? d.projects.find(p => p.id === c.project_id) : null;
-  const chapter = project ? d.chapters.filter(ch => ch.project_id === project.id).sort((a, b) => a.order_index - b.order_index)[0] : null;
-  const history = d.messages.filter(m => m.conversation_id === c.id).slice(-12)
+  const history = thread.slice(Math.max(0, thread.indexOf(turn) - 12), thread.indexOf(turn))
     .map(m => ({ role: m.role, content: m.content }));
 
   // 记忆跨书接入：读取本会话临时接入的其他作品
@@ -195,13 +229,12 @@ router.get('/:id/stream', (req, res) => {
     return pj && (pj.user_id === req.user.id || (pj.collaborators || []).some(x => x.user_id === req.user.id));
   });
 
-  const lastUser = [...d.messages].reverse().find(m => m.conversation_id === c.id && m.role === 'user');
-  const input = lastUser ? lastUser.content : '';
+  const input = turn.content;
 
   // 加载用户 @ 的参考文章分块（大文本按需取，限制总注入量防超长）
   let referenceDocs = [];
   try {
-    const refIds = lastUser?.reference_doc_ids || [];
+    const refIds = turn.reference_doc_ids || [];
     if (refIds.length) {
       const docs = d.reference_docs.filter(x => refIds.includes(x.id) && x.project_id === c.project_id);
       for (const doc of docs) {
@@ -222,26 +255,19 @@ router.get('/:id/stream', (req, res) => {
     try {
       send('start', { ok: true });
       const { reply, replyType, source, tool, params } = await runWritingAgent({
-        persona, project, chapter, input, history, wantVoice: lastUser?.reply_as_voice, userId: req.user.id, conversationId: c.id, referenceDocs, linkedProjectIds,
+        persona, project, chapter, selection, input, history, wantVoice: turn.reply_as_voice, userId: req.user.id, conversationId: c.id, referenceDocs, linkedProjectIds,
       });
       // 流式输出：按句分片
       const chunks = reply.split(/(?<=[。！？!?；;])/).filter(s => s.trim());
-      const step = Math.max(1, Math.floor((chunks.length || 1) / 10));
-      let emitted = '';
-      for (let i = 0; i < chunks.length; i++) {
-        const piece = chunks[i] + (i < chunks.length - 1 ? '' : '');
-        emitted += piece;
-        send('text_delta', { delta: piece });
-        if ((i + 1) % step === 0) await new Promise(r => setTimeout(r, 60));
-      }
+      for (const piece of chunks) send('text_delta', { delta: piece });
       const now = new Date().toISOString();
-      const assistantMsg = { id: uuid(), conversation_id: c.id, role: 'assistant', content: reply.trim(), reply_type: replyType, source, tool: tool || null, params: params || null, created_at: now };
+      const assistantMsg = { id: uuid(), conversation_id: c.id, role: 'assistant', response_to: turn.id, content: reply.trim(), reply_type: replyType, source, tool: tool || null, params: params || null, chapter_id: chapter?.id || null, selection: turn.selection, created_at: now };
       d.messages.push(assistantMsg);
       d.stats.messages_sent++;
       c.updated_at = now;
       saveDb();
-      send('text_done', { message_id: assistantMsg.id, reply_type: replyType, source, tool: tool || null, params: params || null });
-      if (lastUser?.reply_as_voice) {
+      send('text_done', { message_id: assistantMsg.id, reply_type: replyType, source, tool: tool || null, params: params || null, message: { ...assistantMsg, draft_segments: draftSegments(assistantMsg) } });
+      if (turn.reply_as_voice) {
         send('audio_ready', { audio_url: null, note: '使用浏览器 TTS 播放', voice: voice ? { display_name: voice.display_name, params: voice.params } : null, text: reply.trim() });
       }
       send('done', {});
@@ -250,6 +276,8 @@ router.get('/:id/stream', (req, res) => {
       console.error('[SSE]', e);
       send('error', { message: e.message || '生成失败' });
       res.end();
+    } finally {
+      generatingReplies.delete(turn.id);
     }
   })();
 
@@ -267,44 +295,63 @@ router.post('/:id/adopt', (req, res) => {
   const { message_id, chapter_id, mode, text } = req.body || {};
   const msg = d.messages.find(m => m.id === message_id && m.conversation_id === c.id);
   if (!msg || msg.role !== 'assistant') return res.status(400).json({ code: 40001, message: '消息不存在或不是助手回复' });
-  // 只有带正文建议的回复可以采纳；问答/鼓励/其他不写入文章
-  if (!['suggestion', 'feedback', 'writing'].includes(msg.reply_type)) {
-    return res.status(400).json({ code: 40003, message: '这条回复是问答或鼓励内容，不能作为正文建议采纳' });
+  const project = c.project_id ? ownProject(req, c.project_id) : null;
+  if (!project || !canEdit(req, project)) return res.status(403).json({ code: 40301, message: '没有作品编辑权限' });
+  const segments = draftSegments(msg);
+  if (!segments.length) return res.status(400).json({ code: 40003, message: '这条回复没有可采纳的正文' });
+  const requested = req.body.segment_indices ?? (mode === 'segment'
+    ? [segments.indexOf(String(text || '').trim())]
+    : segments.map((_, index) => index));
+  if (!Array.isArray(requested) || !requested.length ||
+      requested.some(i => !Number.isInteger(i) || i < 0 || i >= segments.length)) {
+    return res.status(400).json({ code: 40001, message: '请选择预览中的正文段落' });
   }
-  // 支持部分采纳：mode=segment 时只采纳指定的文本段
-  const adoptText = (mode === 'segment' && text) ? String(text).trim() : msg.content;
-  if (!adoptText.trim()) return res.status(400).json({ code: 40001, message: '回复内容为空' });
 
-  let targetChapter;
-  if (chapter_id) {
-    targetChapter = d.chapters.find(ch => ch.id === chapter_id && ch.project_id === c.project_id);
-    if (!targetChapter) return res.status(404).json({ code: 40401, message: '目标章节不存在' });
-    if ((req.body.base_content !== undefined && req.body.base_content !== targetChapter.content)
-      || (req.body.base_title !== undefined && req.body.base_title !== targetChapter.title)) {
+  const saved = Array.isArray(msg.adopted_segments) ? msg.adopted_segments : [];
+  const remaining = [...new Set(requested)].filter(i => !saved.includes(i)).sort((a, b) => a - b);
+  const targetId = msg.adopted_chapter_id || msg.chapter_id || chapter_id;
+  let target = targetId ? d.chapters.find(ch => ch.id === targetId && ch.project_id === project.id) : null;
+  if (targetId && !target) return res.status(404).json({ code: 40401, message: '目标章节不存在' });
+  const result = () => res.json({ code: 0, data: {
+    chapter: target, adopted: !!msg.adopted_at, adopted_at: msg.adopted_at,
+    adopted_segments: msg.adopted_segments || [], adopted_chapter_id: msg.adopted_chapter_id,
+  } });
+  if (msg.adopted_at || !remaining.length) return result();
+  if (chapter_id && targetId !== chapter_id) return res.status(409).json({ code: 40901, message: '这条建议已绑定发起时的章节' });
+  const adoptText = remaining.map(i => segments[i]).join('\n\n');
+  const now = new Date().toISOString();
+  if (target) {
+    const content = target.content || '';
+    const anchor = msg.selection;
+    const selected = anchor && chapterRevision(target) === anchor.revision ? readSelection(content, anchor) : null;
+    if (anchor && !selected) return res.status(409).json({ code: 40901, message: '原选段已变化，请重新生成' });
+    if ((req.body.base_content !== undefined && req.body.base_content !== content)
+      || (req.body.base_title !== undefined && req.body.base_title !== target.title)) {
       return res.status(409).json({ code: 40901, message: '目标章节已更新，请核对正文后再采纳' });
     }
-    const now = new Date().toISOString();
-    pushChapterSnapshot(d, targetChapter.id, targetChapter.content, '采纳对话内容前');
-    targetChapter.content = (targetChapter.content ? targetChapter.content + '\n\n' : '') + adoptText.trim();
-    targetChapter.word_count = targetChapter.content.length;
-    targetChapter.updated_at = now;
-    const proj = d.projects.find(p => p.id === c.project_id);
-    if (proj) proj.updated_at = now;
+    pushChapterSnapshot(d, target.id, content, '采纳对话内容前');
+    if (selected) {
+      target.content = req.body.placement === 'after'
+        ? content.slice(0, selected.end) + '\n\n' + adoptText + content.slice(selected.end)
+        : content.slice(0, selected.start) + adoptText + content.slice(selected.end);
+    } else {
+      target.content = (content ? content + '\n\n' : '') + adoptText;
+    }
+    target.word_count = target.content.length;
+    target.updated_at = now;
   } else {
-    if (!c.project_id) return res.status(400).json({ code: 40001, message: '该会话未关联作品，无法新建章节' });
-    const now = new Date().toISOString();
-    const maxOrder = d.chapters.filter(ch => ch.project_id === c.project_id).reduce((m, ch) => Math.max(m, ch.order_index), -1);
-    targetChapter = {
-      id: uuid(), project_id: c.project_id, title: '新章节（来自对话）', content: adoptText.trim(),
-      order_index: maxOrder + 1, status: 'draft', word_count: adoptText.trim().length, created_at: now, updated_at: now,
-    };
-    d.chapters.push(targetChapter);
+    const maxOrder = d.chapters.filter(ch => ch.project_id === project.id).reduce((m, ch) => Math.max(m, ch.order_index), -1);
+    target = { id: uuid(), project_id: project.id, title: '新章节（来自对话）', content: adoptText,
+      order_index: maxOrder + 1, status: 'draft', word_count: adoptText.length, created_at: now, updated_at: now };
+    d.chapters.push(target);
   }
-  // 标记消息已采纳
-  msg.adopted_at = new Date().toISOString();
+  project.updated_at = now;
+  msg.adopted_chapter_id = target.id;
+  msg.adopted_segments = [...saved, ...remaining];
+  if (msg.selection || msg.adopted_segments.length === segments.length) msg.adopted_at = now;
   saveDb();
-  notifyChapterSaved(targetChapter);
-  res.json({ code: 0, data: { chapter: targetChapter, adopted: true } });
+  notifyChapterSaved(target);
+  return result();
 });
 
 router.delete('/:id', (req, res) => {

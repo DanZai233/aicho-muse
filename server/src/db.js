@@ -1526,15 +1526,15 @@ export const MAX_SNAPSHOTS = 50;
 
 export function latestSnapshotOf(d, chapterId) {
   return d.snapshots
-    .filter((s) => s.chapter_id === chapterId)
+    .filter((s) => s.chapter_id === chapterId && s.kind !== 'candidate')
     .sort((a, b) => b.created_at.localeCompare(a.created_at))[0] || null;
 }
 
-export function pushChapterSnapshot(d, chapterId, content, note) {
+export function pushChapterSnapshot(d, chapterId, content, note, candidateId) {
   const now = new Date().toISOString();
   const latest = latestSnapshotOf(d, chapterId);
   // 保存前校验：跟上个版本没有差异则不保存
-  if (latest && latest.content === content) {
+  if (!candidateId && latest && latest.content === content) {
     return { pushed: false, unchanged: true };
   }
   d.snapshots.push({
@@ -1542,6 +1542,7 @@ export function pushChapterSnapshot(d, chapterId, content, note) {
     chapter_id: chapterId,
     content,
     note: note || '保存版本',
+    ...(candidateId ? { kind: 'candidate', source_draft_id: candidateId } : {}),
     created_at: now,
   });
   // 只保留该章节最新 50 条，超出自动删除最旧的（不影响其他章节）

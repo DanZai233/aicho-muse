@@ -7,11 +7,11 @@ import { Avatar, Button, Badge, Modal, Input, Spinner } from '../components/ui';
 import { ChapterSaves, type SaveState } from '../lib/chapterSaves';
 import MarkdownEditor from '../components/MarkdownEditor';
 import BookCover from '../components/BookCover';
-import DiffReview from '../components/DiffReview';
+import DiffReview, { type AdoptionResult } from '../components/DiffReview';
+import InlineRevision, { type TextSelection } from '../components/InlineRevision';
 import RemoteCursors, { colorForMember } from '../components/presence/RemoteCursors';
 import OnlineAvatars from '../components/presence/OnlineAvatars';
 import { usePresence } from '../lib/usePresence';
-import { measureCaret } from '../lib/caret';
 import { getSpeechRecognition, startQuietRecording, speak, stopSpeak, stopSpeakTTS, speakWithTTS, interruptSpeech } from '../lib/speech';
 import { saveDraft, getDraft, clearDraft, listPending } from '../lib/drafts';
 import CitationsPanel from '../components/CitationsPanel';
@@ -19,6 +19,8 @@ import PaperInfoPanel from '../components/PaperInfoPanel';
 import ReferenceDocsPanel from '../components/ReferenceDocsPanel';
 import RelationshipGraph from '../components/RelationshipGraph';
 import ReviewModal from '../components/ReviewModal';
+import type { ReviewEvidence } from '../components/ReviewFindings';
+import { measureCaret } from '../lib/caret';
 import MemoryLinkModal from '../components/MemoryLinkModal';
 import ReviewsPanel from '../components/ReviewsPanel';
 import { OutlinePlanner, OutlineDraft, type OutlineSource } from '../components/OutlineWorkshop';
@@ -26,9 +28,6 @@ import { OutlinePlanner, OutlineDraft, type OutlineSource } from '../components/
 const REPLY_LABEL: Record<string, string> = { question: '提问', feedback: '反馈', suggestion: '建议', encouragement: '鼓励', guide: '引导', writing: '写作稿', other: '回复' };
 
 const TOOL_LABEL: Record<string, string> = { polish: '润色', expand: '扩写', condense: '缩写', continue: '续写', restyle: '风格迁移' };
-// 只有带正文建议的回复可进入 diff 与采纳（提问/鼓励/其他不写入文章）
-const ADOPTABLE_TYPES = new Set(['suggestion', 'feedback', 'writing']);
-const isAdoptable = (t?: string) => !!t && ADOPTABLE_TYPES.has(t);
 
 type StructItem = { id: string; [k: string]: any };
 
@@ -108,7 +107,7 @@ function StructurePanel({ kind, items, setItems, title, addLabel, fields, projec
                 {i.tags?.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{i.tags.map((t: string) => <Badge key={t}>{t}</Badge>)}</div>}
               </div>
               <div className="flex shrink-0 items-center gap-1">
-                {kind === 'outline' && onWrite && <button onClick={() => onWrite(i)} className="text-xs text-accent" title="按这个大纲生成正文草稿">写正文</button>}
+                {kind === 'outline' && onWrite && <button onClick={() => onWrite(i)} className="text-xs text-accent" title="按这个大纲生成正文草稿">{i.chapter_id ? '继续写本章' : '写正文'}</button>}
                 {(kind === 'outline' || kind === 'characters') && onAI && (
                   <button onClick={() => onAI(kind, i.id, i)} title="AI 生成 / 润色"
                     className="text-xs text-accent/70 opacity-100 transition group-hover:opacity-100 md:opacity-0 md:group-hover:opacity-100 hover:text-accent">✨</button>
@@ -411,21 +410,66 @@ export default function Workspace() {
     await loadConvs();
   };
 
+  const pendingReviewLocation = useRef<ReviewEvidence | null>(null);
+  const [editorSelection, setEditorSelection] = useState<TextSelection | null>(null);
+  const [revisionTarget, setRevisionTarget] = useState<{ chapterId: string; selection: TextSelection } | null>(null);
+  useEffect(() => { setEditorSelection(null); setRevisionTarget(null); }, [chapter?.id]);
+
+  const locateReviewEvidence = (evidence: ReviewEvidence) => {
+    const target = saves.current(evidence.chapter_id) || chapters.find(c => c.id === evidence.chapter_id);
+    if (!target) { setNotice('文评对应的章节已不存在'); return; }
+    pendingReviewLocation.current = evidence;
+    setChapter(target);
+    setBookView('write');
+    setShowReview(false);
+    setShowSidebar(false);
+  };
+
+  useEffect(() => {
+    const evidence = pendingReviewLocation.current;
+    if (!evidence || bookView !== 'write' || evidence.chapter_id !== chapter?.id || showReview) return;
+    const frame = requestAnimationFrame(() => {
+      const ta = editorRef.current;
+      if (!ta) { setNotice('请切回正文编辑后再定位'); return; }
+      pendingReviewLocation.current = null;
+      const offset = evidence.offset ?? -1;
+      const start = offset >= 0 && ta.value.slice(offset, offset + evidence.quote.length) === evidence.quote
+        ? offset : ta.value.indexOf(evidence.quote);
+      if (start < 0) { setNotice('原文已修改，已打开对应章节'); return; }
+      ta.focus();
+      ta.setSelectionRange(start, start + evidence.quote.length);
+      const caret = measureCaret(ta, start);
+      ta.scrollTop = Math.max(0, ta.scrollTop + caret.y - ta.clientHeight / 3);
+    });
+    return () => cancelAnimationFrame(frame);
+  });
+
   const send = async (text?: string) => {
     const content = (text ?? input).trim();
     if (!content || !conv || streaming) return;
+    const activeChapter = bookView === 'write' && chapter?.project_id === conv.project_id ? chapter : null;
+    const selection = activeChapter && editorRef.current && editorSelection &&
+      activeChapter.content.slice(editorSelection.start, editorSelection.end) === editorSelection.text ? editorSelection : null;
     interruptSpeech(); setSpeaking(false);
-    setInput(''); setPendingTrans(null);
-    setMessages(prev => [...prev, { id: 'local-' + Date.now(), conversation_id: conv.id, role: 'user', content, created_at: new Date().toISOString() }]);
     setStreaming(true); setStreamText('');
     abortRef.current = new AbortController();
     try {
-      await api.post('/conversations/' + conv.id + '/messages', { content, reference_doc_ids: pickedRefs });
-      const resp = await fetch('/api/v1/conversations/' + conv.id + '/stream', { headers: { Authorization: 'Bearer ' + localStorage.getItem('am_token') }, signal: abortRef.current.signal });
-      if (!resp.ok || !resp.body) throw new Error('流式连接失败');
+      if (activeChapter) await saves.flush(activeChapter.id);
+      const { message } = await api.post<{ message: Message }>('/conversations/' + conv.id + '/messages', {
+        content, reference_doc_ids: pickedRefs, chapter_id: activeChapter?.id || null, selection,
+      });
+      setInput(prev => prev.trim() === content ? '' : prev);
+      setPendingTrans(null);
+      setMessages(prev => [...prev, message]);
+      const resp = await fetch('/api/v1/conversations/' + conv.id + '/stream?message_id=' + encodeURIComponent(message.id), { headers: { Authorization: 'Bearer ' + localStorage.getItem('am_token') }, signal: abortRef.current.signal });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        throw Error(data.message || '生成连接失败');
+      }
+      if (!resp.body) throw Error('生成连接失败');
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
-      let buf = ''; let finalText = ''; let replyType = 'other'; let finalMsgId = '';
+      let buf = ''; let finalText = ''; let finalMsgId = ''; let finalMessage: Message | undefined; let streamError = '';
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -439,7 +483,8 @@ export default function Workspace() {
           try {
             const data = JSON.parse(dataLine);
             if (event === 'text_delta') { setStreamText(p => p + data.delta); finalText += data.delta; }
-            else if (event === 'text_done') { replyType = data.reply_type || 'other'; finalMsgId = data.message_id || ''; }
+            else if (event === 'text_done') { finalMsgId = data.message_id || ''; finalMessage = data.message; }
+            else if (event === 'error') streamError = data.message || '生成失败';
             else if (event === 'audio_ready' && data.text) {
               autoPlayedRef.current = true;
               autoSpeak(data.text, finalMsgId, { rate: data.voice?.params?.rate ?? prefs?.tts_rate ?? 1, pitch: (data.voice?.params?.pitch ?? 0) / 2 + (prefs?.tts_pitch ?? 1) });
@@ -447,8 +492,10 @@ export default function Workspace() {
           } catch { /* ignore */ }
         }
       }
-      if (finalText) {
-        setMessages(prev => [...prev, { id: finalMsgId || 'sse-' + Date.now(), conversation_id: conv.id, role: 'assistant', content: finalText, reply_type: replyType, created_at: new Date().toISOString() }]);
+      if (streamError) throw Error(streamError);
+      if (finalMessage) {
+        const reply = finalMessage;
+        setMessages(prev => [...prev, reply]);
         if (prefs?.read_aloud && !autoPlayedRef.current) autoSpeak(finalText, finalMsgId || 'sse-' + Date.now());
       }
       autoPlayedRef.current = false;
@@ -561,6 +608,10 @@ export default function Workspace() {
       ? { start: ta.selectionStart, end: ta.selectionEnd }
       : null;
     reportCursor(offset, selection, ta.scrollTop);
+    const text = selection && selection.end - selection.start <= 6000 ? ta.value.slice(selection.start, selection.end) : '';
+    setEditorSelection(prev => selection && text.trim()
+      ? prev?.start === selection.start && prev.end === selection.end && prev.text === text ? prev : { ...selection, text }
+      : null);
   }, [reportCursor]);
 
   // 远端光标坐标：基于本地 textarea 与远端 offset 计算
@@ -695,12 +746,20 @@ export default function Workspace() {
     if (!confirm('恢复到该版本？当前内容会保留为一条新记录。')) return;
     if (!chapter) return;
     const id = chapter.id;
-    await saves.flush(id);
-    const version = saves.capture().get(id);
-    await api.post('/chapters/' + id + '/restore', { version_id: vid });
-    setShowVersions(false);
-    const fresh = saves.receive((await api.get<{ chapter: Chapter }>('/chapters/' + id)).chapter, version);
-    setChapter(prev => prev?.id === fresh.id ? fresh : prev); setChapters(prev => prev.map(c => c.id === fresh.id ? fresh : c));
+    try {
+      await saves.flush(id);
+      const base = saves.current(id) || chapter;
+      const version = saves.capture().get(id);
+      const result = await api.post<{ chapter: Chapter }>('/chapters/' + id + '/restore', {
+        version_id: vid, base_content: base.content, base_title: base.title,
+      });
+      setShowVersions(false);
+      const fresh = saves.receive(result.chapter, version);
+      setChapter(prev => prev?.id === fresh.id ? fresh : prev);
+      setChapters(prev => prev.map(c => c.id === fresh.id ? fresh : c));
+    } catch (e) {
+      setNotice((e as Error).message);
+    }
   };
   const saveVersion = async () => {
     if (!chapter) return;
@@ -765,14 +824,33 @@ export default function Workspace() {
     finally { setCheckBusy(false); }
   };
 
-  const handleAdopted = async (adoptedText: string, full: boolean) => {
+  const handleAdopted = (result: AdoptionResult) => {
     if (!diffMsg) return;
-    setMessages(prev => prev.map(m => m.id === diffMsg.id ? { ...m, adopted_at: new Date().toISOString() } : m));
-    setDiffMsg(null);
-    setAdoptDone(full ? '✓ 已采纳全部到文章' : '✓ 已采纳一段到文章');
+    const update = (m: Message) => ({ ...m,
+      adopted_at: result.adopted_at,
+      adopted_segments: result.adopted_segments,
+      adopted_chapter_id: result.adopted_chapter_id,
+    });
+    setMessages(prev => prev.map(m => m.id === diffMsg.id ? update(m) : m));
+    setDiffMsg(result.adopted_at ? null : update(diffMsg));
+    setAdoptDone(result.adopted_at ? '已采纳到正文' : '已采纳所选段落');
     setTimeout(() => setAdoptDone(null), 3000);
-    if (project) loadProject(project.id);
-    await loadConvs();
+    const merged = saves.receive(result.chapter);
+    setChapter(prev => prev?.id === merged.id ? merged : prev);
+    setChapters(prev => prev.some(c => c.id === merged.id) ? prev.map(c => c.id === merged.id ? merged : c) : [...prev, merged]);
+  };
+
+  const onRevisionSaved = (updated: Chapter, selection: TextSelection) => {
+    const merged = saves.receive(updated);
+    setChapter(prev => prev?.id === merged.id ? merged : prev);
+    setChapters(prev => prev.map(c => c.id === merged.id ? merged : c));
+    if (chapter?.id === merged.id) requestAnimationFrame(() => {
+      const editor = editorRef.current;
+      if (editor?.value === updated.content) {
+        editor.focus();
+        editor.setSelectionRange(selection.start, selection.end);
+      }
+    });
   };
 
   const openCover = () => {
@@ -1053,7 +1131,7 @@ export default function Workspace() {
                 fields={[{ key: 'title', label: '标题', placeholder: '例如：离家前夜' }, { key: 'summary', label: '内容概述', placeholder: '这一节发生什么…' }]}
                 projectId={project.id} onChanged={() => loadStructure(project.id)} emptyHint="还没有大纲，先搭好章节骨架，故事就有了方向" chapters={chapters}
                 onAI={(kind, id, item) => { setAiItem({ kind, id, item }); setAiMode('polish'); setAiPrompt(''); setAiResult(''); setAiErr(''); }}
-                onSuggest={openSuggest} onWrite={item => setOutlineDraft({ id: item.id, title: item.title || '未命名', summary: item.summary || '' })} />
+                onSuggest={openSuggest} onWrite={item => setOutlineDraft({ id: item.id, title: item.title || '未命名', summary: item.summary || '', chapter_id: item.chapter_id })} />
             )}
             {leftTab === 'characters' && project && (
               <>
@@ -1084,7 +1162,7 @@ export default function Workspace() {
                 onPick={id => setPickedRefs(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])} picked={pickedRefs} />
             )}
             {leftTab === 'reviews' && project && (
-              <ReviewsPanel projectId={project.id} />
+              <ReviewsPanel projectId={project.id} onLocate={locateReviewEvidence} />
             )}
             {refMsg && <p className="mt-2 px-2 text-xs text-ink/55">{refMsg}</p>}
           </div>
@@ -1223,9 +1301,18 @@ export default function Workspace() {
                     </div>
                   </div>
 
+                  {revisionTarget?.chapterId === chapter.id && <InlineRevision
+                    key={revisionTarget.chapterId + ':' + revisionTarget.selection.start + ':' + revisionTarget.selection.end}
+                    chapterId={chapter.id} selection={revisionTarget.selection}
+                    prepare={async () => { await saves.flush(chapter.id); return saves.current(chapter.id); }}
+                    onSaved={onRevisionSaved} onClose={() => setRevisionTarget(null)}
+                  />}
                   <div className="border-t border-ink/10 bg-surface/80 px-4 py-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="mr-1 text-xs text-ink/40">AI 工具：</span>
+                      {editorSelection && chapter.content.slice(editorSelection.start, editorSelection.end) === editorSelection.text && (
+                        <button className="rounded-full bg-ink px-3 py-1 text-xs text-paper" onClick={() => setRevisionTarget({ chapterId: chapter.id, selection: editorSelection })}>改选中段落</button>
+                      )}
                       {Object.entries(TOOL_LABEL).map(([k, v]) => (
                         <button key={k} onClick={() => runTool(k as any)} disabled={toolBusy || !chapter.content}
                           className={"rounded-full px-3 py-1 text-xs transition disabled:opacity-40 " + (toolMode === k && toolResult ? 'bg-ink text-paper' : 'bg-accentlight/60 text-ink hover:bg-accentlight')}>{v}</button>
@@ -1337,8 +1424,8 @@ export default function Workspace() {
                         >{speakingId === m.id ? '⏹' : '▶'}</button>
                         {m.adopted_at ? (
                           <span className="text-xs text-emerald-600">✓ 已采纳到文章</span>
-                        ) : isAdoptable(m.reply_type) ? (
-                          <button onClick={() => setDiffMsg(diffMsg?.id === m.id ? null : m)} className={"text-xs hover:underline " + (diffMsg?.id === m.id ? 'text-emerald-700 font-medium' : 'text-accent')}>✏️ 查看建议 diff</button>
+                        ) : m.draft_segments?.length ? (
+                          <button onClick={() => setDiffMsg(diffMsg?.id === m.id ? null : m)} className={"text-xs hover:underline " + (diffMsg?.id === m.id ? 'text-emerald-700 font-medium' : 'text-accent')}>查看正文草稿</button>
                         ) : null}
                       </div>
                     )}
@@ -1358,8 +1445,8 @@ export default function Workspace() {
                   </div>
                 </div>
               )}
-              {diffMsg && conv && (
-                <DiffReview message={diffMsg} conversationId={conv.id} chapter={chapter} chapters={chapters} beforeAdopt={async id => { await saves.flush(id); return saves.current(id); }} onAdopted={handleAdopted} onClose={() => setDiffMsg(null)} />
+              {diffMsg && conv && diffMsg.conversation_id === conv.id && (
+                <DiffReview key={diffMsg.id} message={diffMsg} conversationId={conv.id} chapter={chapter} chapters={chapters} beforeAdopt={async id => { await saves.flush(id); return saves.current(id); }} onAdopted={handleAdopted} onClose={() => setDiffMsg(null)} />
               )}
             </div>
 
@@ -1580,10 +1667,17 @@ export default function Workspace() {
       </Modal>
 
       {showOutlinePlanner && project && <OutlinePlanner key={project.id} project={project} onClose={() => setShowOutlinePlanner(false)} onAdopted={() => { loadStructure(project.id); loadProject(project.id); setNotice('详细大纲已添加，点击各章「写正文」即可开始'); }} />}
-      {outlineDraft && <OutlineDraft key={outlineDraft.id} node={outlineDraft} onClose={() => setOutlineDraft(null)} onAdopted={ch => {
-        const merged = saves.receive(ch); setChapters(prev => [...prev.filter(c => c.id !== ch.id), merged]); setChapter(merged); setBookView('write');
+      {outlineDraft && <OutlineDraft key={outlineDraft.id} node={outlineDraft} chapter={chapters.find(c => c.id === outlineDraft.chapter_id)}
+        prepare={id => saves.flush(id)} onClose={() => setOutlineDraft(null)} onAdopted={(ch, candidate) => {
+        if (candidate) {
+          setChapter(saves.receive(ch)); setBookView('write');
+          setNotice('已保存为候选版本，可在版本历史中查看');
+          return;
+        }
+        const merged = saves.receive(ch); setChapters(prev => [...prev.filter(c => c.id !== ch.id), merged].sort((a, b) => a.order_index - b.order_index)); setChapter(merged); setBookView('write');
         setProject(prev => prev && ({ ...prev, chapter_count: chapters.filter(c => c.id !== ch.id).length + 1, word_count: chapters.filter(c => c.id !== ch.id).reduce((total, c) => total + c.content.length, 0) + ch.content.length }));
-        if (project) loadStructure(project.id); setNotice('正文已保存为新章节');
+        if (project) { loadStructure(project.id); loadProject(project.id); }
+        setNotice('正文已保存到关联章节');
       }} />}
       <Modal open={!!suggestKind} onClose={() => setSuggestKind(null)} title={'✨ AI 建议 · ' + (suggestKind === 'outline' ? '大纲' : suggestKind === 'characters' ? '人物' : '时间线')}>
         <div className="space-y-3">
@@ -1708,8 +1802,10 @@ export default function Workspace() {
               <div>
                 <div className="text-sm font-medium">{v.note || '编辑'}</div>
                 <div className="text-xs text-ink/40">{new Date(v.created_at).toLocaleString()} · {v.content?.length || 0} 字</div>
+                <details className="mt-1 text-xs"><summary className="cursor-pointer text-accent">查看正文</summary>
+                  <p className="mt-2 max-h-60 overflow-y-auto whitespace-pre-wrap break-words leading-6">{v.content}</p></details>
               </div>
-              <Button variant="subtle" onClick={() => restoreVersion(v.id)} className="text-xs">恢复</Button>
+              <Button variant="subtle" onClick={() => restoreVersion(v.id)} className="shrink-0 text-xs">{v.kind === 'candidate' ? '使用此稿' : '恢复'}</Button>
             </div>
           ))}
         </div>
@@ -1747,6 +1843,13 @@ export default function Workspace() {
         projectId={project?.id || ''}
         projectTitle={project?.title || ''}
         defaultPersonaId={project?.default_persona_id || null}
+        chapters={chapters}
+        initialChapterId={bookView === 'write' ? chapter?.id : undefined}
+        beforeReview={async id => {
+          if (id) await saves.flush(id);
+          else await Promise.all(chapters.map(c => saves.flush(c.id)));
+        }}
+        onLocate={locateReviewEvidence}
         onClose={() => setShowReview(false)}
       />
     </Layout>

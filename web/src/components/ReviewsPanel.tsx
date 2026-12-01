@@ -1,6 +1,7 @@
 // 文评收藏面板：展示收下的文评（内容 / 谁评价的 / 音色信息），可重新朗读或删除
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../lib/api';
+import ReviewFindings, { type ReviewCoverage, type ReviewEvidence, type ReviewFinding } from './ReviewFindings';
 import { speakWithTTS, stopSpeakTTS } from '../lib/speech';
 
 export type SavedReview = {
@@ -9,10 +10,10 @@ export type SavedReview = {
   persona_id: string | null; persona_name: string; persona_avatar?: string; persona_avatar_color?: string;
   voice_id: string | null; voice_name: string;
   score: number; summary: string; paragraphs: string[]; quote: string;
-  source?: string; created_at: string;
+  source?: string; created_at: string; coverage?: ReviewCoverage; findings?: ReviewFinding[];
 };
 
-export default function ReviewsPanel({ projectId, onChanged }: { projectId: string; onChanged?: () => void }) {
+export default function ReviewsPanel({ projectId, onChanged, onLocate }: { projectId: string; onChanged?: () => void; onLocate?: (evidence: ReviewEvidence) => void }) {
   const [reviews, setReviews] = useState<SavedReview[]>([]);
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [loadingId, setLoadingId] = useState<string | null>(null);
@@ -71,6 +72,7 @@ export default function ReviewsPanel({ projectId, onChanged }: { projectId: stri
           <div className="mt-1.5 space-y-1.5 whitespace-pre-wrap text-xs leading-6 text-ink/65">
             {(r.paragraphs || []).map((para, i) => <p key={i}>{para}</p>)}
           </div>
+          <ReviewFindings findings={r.findings} coverage={r.coverage} onLocate={onLocate} />
           {r.quote && <p className="mt-2 text-xs italic text-ink/45">—— {r.quote}</p>}
         </div>
       ))}

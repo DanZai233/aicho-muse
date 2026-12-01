@@ -111,6 +111,10 @@ router.post('/chapters/:id/restore', (req, res) => {
   if (!canEdit(req, projectOf(ch))) return res.status(403).json({ code: 40301, message: '没有编辑权限' });
   const snap = d.snapshots.find(s => s.id === req.body?.version_id);
   if (!snap || snap.chapter_id !== ch.id) return res.status(400).json({ code: 40001, message: '版本不存在' });
+  if ((req.body.base_content !== undefined && req.body.base_content !== ch.content) ||
+      (req.body.base_title !== undefined && req.body.base_title !== ch.title)) {
+    return res.status(409).json({ code: 40901, message: '章节已更新，请核对当前正文再恢复版本' });
+  }
   // 回滚前把当前内容留档（与最新版本无差异则跳过）
   pushChapterSnapshot(d, ch.id, ch.content, '回滚到历史版本');
   ch.content = snap.content;

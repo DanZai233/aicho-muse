@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import { authRequired } from '../auth.js';
-import { db, saveDb, uuid } from '../db.js';
+import { db, saveDb, uuid, pushChapterSnapshot } from '../db.js';
 import { canView, canEdit } from '../access.js';
 import { callLLM } from '../ai.js';
 import { writingContext, EDITOR_RULES } from '../writing/genres.js';
+import { bookChapters, buildWritingContext } from '../writing/context.js';
+import { chapterRevision } from '../writing/revisions.js';
 import { notifyChapterSaved } from '../realtime/rooms.js';
 
 const text = (value, max = 12000) => typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -68,40 +70,93 @@ export function createPlanningRouter(generate = callLLM) {
       res.json({ code: 0, data: { nodes: created } });
     } catch (e) { res.status(400).json({ code: 40001, message: e.message }); }
   });
+  function linkedChapter(n, p) {
+    return db().chapters.find(c => c.id === n.chapter_id && c.project_id === p.id);
+  }
+
   router.post('/outline/:id/draft', async (req, res) => {
     const found = node(req, res); if (!found) return;
     const { n, p } = found;
-    const source = { title: n.title, summary: n.summary };
+    const chapter = linkedChapter(n, p);
+    const source = { title: n.title, summary: n.summary, chapter_id: chapter?.id || null, revision: chapter ? chapterRevision(chapter) : null };
+    const instructions = text(req.body?.instructions, 3000);
+    const section = text(req.body?.section, 300);
+    const mode = section ? 'section' : 'chapter';
     const words = Math.max(300, Math.min(4000, Number(req.body?.word_count) || 1200));
-    const outline = db().outline_nodes.filter(x => x.project_id === p.id).sort((a, b) => a.order_index - b.order_index);
-    const index = outline.findIndex(x => x.id === n.id);
-    const previous = index > 0 ? outline[index - 1] : null;
-    const previousChapter = previous?.chapter_id ? db().chapters.find(c => c.id === previous.chapter_id && c.project_id === p.id) : null;
-    const characters = db().character_cards.filter(c => c.project_id === p.id).slice(0, 12).map(c => ({ name: c.name, role: c.role, description: c.description, arc: c.arc }));
+    const task = section
+      ? '只写要添加到当前章末的小节。使用指定小节标题，补充新内容，避免复述已有正文。'
+      : '按本章大纲写一份完整的本章正文草稿。不要写后续章节。';
     try {
       const result = await generate([
-        { role: 'system', content: EDITOR_RULES + '\n你是文学与非虚构写作助手。只写所选大纲章节的正文，严格落实本章要点、语言、口吻与禁区，保持章节之间连贯。不要输出策划说明、提问、写作稿标签或下章正文。可以使用小标题、清单和例子，但不得照搬其他作品。生活指南兼顾温柔幽默与实用性，每节给出低精力可做的小步骤；叙事作品则写具体场景，避免把大纲直接扩成提要。' },
-        { role: 'user', content: writingContext(p) + '\n写作约定：' + JSON.stringify(p.writing_brief || {}) + '\n全书目录：' + JSON.stringify(outline.map(x => ({ title: x.title, summary: (x.summary || '').slice(0, 500) }))) + '\n人物设定：' + JSON.stringify(characters) + '\n前章结尾：' + (previousChapter?.content || '').slice(-2000) + '\n本章：' + JSON.stringify(source) + '\n目标约 ' + words + ' 字。额外要求：' + text(req.body?.instructions, 3000) },
-      ], { max_tokens: Math.min(12000, words * 3), temperature: 0.75 });
+        { role: 'system', content: EDITOR_RULES + '\n你是文学与非虚构写作助手。' + task +
+          ' 按作品语言和写作约定写真实可用的正文，保持连贯。只输出正文，可使用小标题、清单和例子。叙事作品写具体场景，避免把大纲扩成提要。' },
+        { role: 'user', content: buildWritingContext(db(), p, { chapter, outlineNode: n, focus: section + ' ' + instructions }) +
+          '\n目标约 ' + words + ' 字。' + (section ? '\n指定小节：' + section : '') + '\n额外要求：' + instructions },
+      ], { max_tokens: Math.min(12000, words * 3), temperature: 0.75, noFallback: true });
       if (!text(result, 50000)) throw new Error('AI 未返回正文，请重试');
-      res.json({ code: 0, data: { content: text(result, 50000), source, draft_id: uuid() } });
+      res.json({ code: 0, data: { content: text(result, 50000), source, draft_id: uuid(), mode, section } });
     } catch (e) { res.status(502).json({ code: 50201, message: e.message || '正文生成失败' }); }
   });
+
   router.post('/outline/:id/draft/adopt', (req, res) => {
     const found = node(req, res); if (!found) return;
     const { n, p } = found, b = req.body || {}, d = db();
     const draftId = text(b.draft_id, 100), content = text(b.content, 50000);
-    if (!draftId || !content) return res.status(400).json({ code: 40001, message: '正文和草稿标识不能为空' });
-    const existing = d.chapters.find(c => c.project_id === p.id && c.source_draft_id === draftId);
-    if (existing) return res.json({ code: 0, data: { chapter: existing, duplicate: true } });
-    if (b.source?.title !== n.title || b.source?.summary !== n.summary) return res.status(409).json({ code: 40901, message: '大纲已更改，请按最新大纲重新生成；当前预览已保留' });
+    const operation = b.operation || 'save';
+    if (!draftId || !content || !['save', 'candidate', 'append', 'replace'].includes(operation)) {
+      return res.status(400).json({ code: 40001, message: '请提供正文草稿和有效的保存方式' });
+    }
+    let chapter = linkedChapter(n, p);
+    const previous = d.chapters.find(c => c.project_id === p.id &&
+      (c.id === chapter?.id || c.source_outline_id === n.id) &&
+      (c.source_draft_id === draftId || c.adopted_drafts?.includes(draftId)));
+    const candidate = chapter && d.snapshots.find(s => s.chapter_id === chapter.id && s.source_draft_id === draftId);
+    if (previous || candidate) return res.json({ code: 0, data: { chapter: previous || chapter, duplicate: true, candidate: !!candidate } });
+    if (b.source?.title !== n.title || b.source?.summary !== n.summary ||
+        (b.source?.chapter_id ?? null) !== (chapter?.id || null) ||
+        (b.source?.revision ?? null) !== (chapter ? chapterRevision(chapter) : null)) {
+      return res.status(409).json({ code: 40901, message: '大纲或关联正文已变化，请核对后重新生成。预览仍可复制。' });
+    }
+    if ((!chapter && operation !== 'save') || (chapter?.content && operation === 'save') ||
+        (operation === 'append' && b.mode !== 'section')) {
+      return res.status(400).json({ code: 40001, message: '请为当前草稿选择适用的保存方式' });
+    }
     const now = new Date().toISOString();
-    const ch = { id: uuid(), project_id: p.id, title: n.title, content, word_count: content.length, order_index: Math.max(-1, ...d.chapters.filter(c => c.project_id === p.id).map(c => c.order_index || 0)) + 1, status: 'draft', source_draft_id: draftId, source_outline_id: n.id, created_at: now, updated_at: now };
-    d.chapters.push(ch);
-    // Existing associated chapters are kept; the new chapter is always an independent draft.
-    if (!n.chapter_id) n.chapter_id = ch.id;
-    n.updated_at = now; p.updated_at = now; saveDb(); notifyChapterSaved(ch);
-    res.json({ code: 0, data: { chapter: ch } });
+    const section = text(b.section, 300);
+    const fullContent = b.mode === 'section' && chapter?.content
+      ? chapter.content + '\n\n' + content
+      : content;
+    if (operation === 'candidate') {
+      pushChapterSnapshot(d, chapter.id, fullContent, section ? '候选小节 · ' + section : '候选正文', draftId);
+      saveDb();
+      return res.json({ code: 0, data: { chapter, candidate: true } });
+    }
+    if (chapter) {
+      pushChapterSnapshot(d, chapter.id, chapter.content || '', section ? '补写小节前' : '应用大纲草稿前');
+      chapter.content = fullContent;
+      chapter.word_count = fullContent.length;
+      chapter.updated_at = now;
+    } else {
+      const chapters = bookChapters(d, p.id);
+      const outline = d.outline_nodes.filter(x => x.project_id === p.id).sort((a, b) => a.order_index - b.order_index);
+      const pos = outline.indexOf(n);
+      const next = outline.slice(pos + 1).find(x => chapters.some(c => c.id === x.chapter_id));
+      const insertAt = next ? chapters.findIndex(c => c.id === next.chapter_id) : chapters.length;
+      chapter = { id: uuid(), project_id: p.id, title: n.title, content, word_count: content.length,
+        order_index: insertAt, status: 'draft', source_draft_id: draftId, created_at: now, updated_at: now };
+      chapters.splice(insertAt, 0, chapter);
+      chapters.forEach((c, i) => { c.order_index = i; });
+      d.chapters.push(chapter);
+      n.chapter_id = chapter.id;
+    }
+    // An existing manually associated chapter can be linked by more than one node.
+    chapter.adopted_drafts = [...(chapter.adopted_drafts || []), draftId].slice(-100);
+    chapter.source_outline_id ||= n.id;
+    n.updated_at = now;
+    p.updated_at = now;
+    saveDb();
+    notifyChapterSaved(chapter);
+    res.json({ code: 0, data: { chapter, candidate: false } });
   });
   return router;
 }

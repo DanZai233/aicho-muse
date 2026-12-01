@@ -1,6 +1,8 @@
 // 写作 Agent：系统提示词构建
 import { AGENT_TOOLS } from './tools.js';
-import { personaPrompt, languageNote, buildSmartContext } from '../ai.js';
+import { personaPrompt, languageNote } from '../ai.js';
+import { db } from '../db.js';
+import { buildWritingContext } from '../writing/context.js';
 
 // 工具输出格式说明（喂给 LLM）
 function toolFormat() {
@@ -11,7 +13,7 @@ function toolFormat() {
   return lines.join('\n');
 }
 
-export function buildAgentSystemPrompt({ persona, project, chapter, assistantName, userName, memories, writingMode, referenceDocs }) {
+export function buildAgentSystemPrompt({ persona, project, chapter, assistantName, userName, memories, writingMode, referenceDocs, selection, focus }) {
   const personaName = persona?.name || '黎文';
   const parts = [
     persona?.name ? personaPrompt(persona) : '',
@@ -45,7 +47,8 @@ export function buildAgentSystemPrompt({ persona, project, chapter, assistantNam
     project?.language ? languageNote(project.language) : '',
     project?.genre === 'paper' ? buildPaperPrompt(project) : '',
     chapter ? `当前章节：${chapter.title}。` : '',
-    project ? buildSmartContext(project.id, chapter?.id) : '',
+    project ? buildWritingContext(db(), project, { chapter, focus, selection }) : '',
+    selection ? '用户选中了当前正文的一部分。讨论或修改时聚焦【当前选段】，把其余正文作为背景。用户要求改写时，只输出替换选段所需的正文。' : '',
     memories?.length ? `【记忆上下文】你记得这些关于用户的创作信息（[] 内标注来源，跨作品接入的记忆不要与原作品混淆，引用时需符合当前作品语境）：\n${memories.map(m => {
       const tag = m._tag ? '《' + m._tag + '》' : (m.scope === 'project' ? '本作品' : '用户');
       return '- [' + tag + '] ' + m.content;

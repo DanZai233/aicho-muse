@@ -2,8 +2,10 @@ import { notifyChapterSaved } from '../realtime/rooms.js';
 import { Router } from 'express';
 import { authRequired } from '../auth.js';
 import { db, saveDb, uuid, pushChapterSnapshot } from '../db.js';
-import { projectRole, canView, canEdit } from '../access.js';
-import { runWritingTool, consistencyCheck } from '../ai.js';
+import { canEdit } from '../access.js';
+import { chapterRevision, readSelection } from '../writing/revisions.js';
+import { buildWritingContext } from '../writing/context.js';
+import { runWritingTool, consistencyCheck, callLLM, cleanWritingOutput } from '../ai.js';
 
 function normPara(p) {
   return p.replace(/[\s，。！？、；：,.!?;:""''「」『』（）()—…·]/g, '').slice(0, 14);
@@ -65,6 +67,32 @@ router.post('/rewrite', async (req, res) => {
   if (!mode || !['polish', 'expand', 'condense', 'continue', 'restyle'].includes(mode)) {
     return res.status(400).json({ code: 40001, message: '不支持的写作工具模式' });
   }
+  if (req.body.selection) {
+    const chapter = ownChapter(req, chapter_id);
+    if (!chapter) return res.status(404).json({ code: 40401, message: '章节不存在' });
+    const selected = readSelection(chapter.content || '', req.body.selection);
+    if (!selected || selected.text !== req.body.selection.text) {
+      return res.status(409).json({ code: 40901, message: '选段已变化，请重新选择正文' });
+    }
+    if (mode === 'continue') return res.status(400).json({ code: 40001, message: '请使用章节续写或选择选段改稿' });
+    const revision = chapterRevision(chapter);
+    const project = db().projects.find(p => p.id === chapter.project_id);
+    const task = { polish: '轻度润色，保留作者的措辞习惯和原意', condense: '压缩冗余，保留核心信息与语气',
+      expand: '补足具体细节，保持原意', restyle: '按作者指定方向改写表达' }[mode];
+    const request = typeof instruction === 'string' ? instruction.trim().slice(0, 1000) : '';
+    try {
+      const context = buildWritingContext(db(), project, { chapter, focus: request, selection: selected });
+      const raw = await callLLM([
+        { role: 'system', content: '你是负责局部改稿的编辑。按作品语言，只输出能直接替换【当前选段】的正文。周围文字作为参考，不复述、不添加解释、标题标记或编辑注。任务：' + task },
+        { role: 'user', content: context + '\n【作者本次要求】' + request },
+      ], { max_tokens: 6500, temperature: 0.5, noFallback: true });
+      const result = cleanWritingOutput(raw);
+      if (!result || result.length > 12000) throw new Error('没有可用的改稿结果');
+      return res.json({ code: 0, data: { result, revision } });
+    } catch {
+      return res.status(502).json({ code: 50201, message: '选段改稿暂时不可用，请重试' });
+    }
+  }
   let text = content || '';
   let sourceChapter = null;
   if (chapter_id) {
@@ -125,7 +153,7 @@ router.post('/apply', (req, res) => {
     || (req.body.base_title !== undefined && req.body.base_title !== ch.title)) {
     return res.status(409).json({ code: 40901, message: '正文已在生成结果后修改，请重新生成，避免覆盖新内容' });
   }
-  if (mode !== 'replace' && mode !== 'append') return res.status(400).json({ code: 40001, message: '请选择替换或追加' });
+  if (mode !== 'replace' && mode !== 'append' && mode !== 'selection') return res.status(400).json({ code: 40001, message: '请选择替换或追加' });
   const d = db();
   const orig = ch.content || '';
   const incoming = String(text || '').trim();
@@ -139,7 +167,16 @@ router.post('/apply', (req, res) => {
 
   let finalText;
   let applied = 'append';
-  if (mode === 'replace') {
+  if (mode === 'selection') {
+    const selected = readSelection(orig, req.body.selection, 12000);
+    if (!selected || selected.text !== req.body.selection.text || req.body.revision !== chapterRevision(ch)) {
+      return res.status(409).json({ code: 40901, message: '正文已变化，请重新选择或保留改稿后手动合并' });
+    }
+    if (typeof text !== 'string' || incoming.length > 12000) return res.status(400).json({ code: 40001, message: '改稿内容过长' });
+    const replacement = text;
+    finalText = orig.slice(0, selected.start) + replacement + orig.slice(selected.end);
+    applied = 'selection';
+  } else if (mode === 'replace') {
     // 用户明确确认整章替换（前端有删除确认）
     finalText = incoming;
     applied = 'replace';
@@ -161,7 +198,7 @@ router.post('/apply', (req, res) => {
   if (proj) proj.updated_at = ch.updated_at;
   saveDb();
   notifyChapterSaved(ch);
-  res.json({ code: 0, data: { chapter: ch, applied } });
+  res.json({ code: 0, data: { chapter: ch, applied, revision: chapterRevision(ch) } });
 });
 
 export default router;

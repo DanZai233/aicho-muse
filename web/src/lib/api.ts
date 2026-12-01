@@ -104,6 +104,8 @@ export type Conversation = {
 export type Message = {
   id: string; conversation_id: string; role: 'user' | 'assistant' | 'tool';
   content: string; reply_type?: string; source?: string; adopted_at?: string; created_at: string;
+  chapter_id?: string | null; selection?: { start: number; end: number; revision: string };
+  draft_segments?: string[]; adopted_segments?: number[]; adopted_chapter_id?: string;
 };
 
 export type Citation = {

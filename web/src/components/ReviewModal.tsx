@@ -1,11 +1,12 @@
 // 文评弹窗：为作品生成风格化文评，可选择助手人设（用 TA 的性格写）与朗读音色
 // 仪式感动效 + 逐字浮现 + 语音朗读
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, Persona, VoiceProfile } from '../lib/api';
+import { api, Persona, VoiceProfile, type Chapter } from '../lib/api';
+import ReviewFindings, { type ReviewCoverage, type ReviewEvidence, type ReviewFinding } from './ReviewFindings';
 import { speakWithTTS, stopSpeakTTS } from '../lib/speech';
 
 export type ReviewStyle = { id: string; name: string; icon: string; desc: string };
-type Review = { score: number; summary: string; paragraphs: string[]; quote: string };
+type Review = { score: number; summary: string; paragraphs: string[]; quote: string; coverage?: ReviewCoverage; findings?: ReviewFinding[] };
 type ReviewResp = { style?: ReviewStyle; persona?: { id: string; name: string; avatar?: string; avatar_color?: string; voice_profile_id?: string | null; voice_id?: string; voice_name?: string } | null; review: Review; saved?: boolean; review_id?: string | null };
 
 const STYLE_FALLBACK: ReviewStyle[] = [
@@ -25,10 +26,13 @@ function scoreColor(score: number) {
   return '#7b4f8a';
 }
 
-export default function ReviewModal({ projectId, projectTitle, open, onClose, defaultPersonaId }: {
+export default function ReviewModal({ projectId, projectTitle, open, onClose, defaultPersonaId, chapters, initialChapterId, beforeReview, onLocate }: {
   projectId: string; projectTitle: string; open: boolean; onClose: () => void; defaultPersonaId?: string | null;
+  chapters: Chapter[]; initialChapterId?: string; beforeReview: (id?: string) => Promise<void>;
+  onLocate: (evidence: ReviewEvidence) => void;
 }) {
   const [styles, setStyles] = useState<ReviewStyle[]>(STYLE_FALLBACK);
+  const [chapterId, setChapterId] = useState('');
   const [styleId, setStyleId] = useState('gentle');
   const [personas, setPersonas] = useState<Persona[]>([]);
   const [personaId, setPersonaId] = useState<string>('');
@@ -47,13 +51,14 @@ export default function ReviewModal({ projectId, projectTitle, open, onClose, de
   // 打开时加载人设 / 音色，并按作品默认人设预选
   useEffect(() => {
     if (!open) return;
+    setChapterId(initialChapterId || '');
     api.get<{ list: Persona[] }>('/personas?page_size=60').then(d => {
       setPersonas(d.list || []);
       const pid = defaultPersonaId && d.list.some(p => p.id === defaultPersonaId) ? defaultPersonaId : '';
       setPersonaId(pid);
     }).catch(() => {});
     api.get<{ list: VoiceProfile[] }>('/voices?page_size=60').then(d => setVoices(d.list || [])).catch(() => {});
-  }, [open, defaultPersonaId]);
+  }, [open, defaultPersonaId, initialChapterId]);
 
   // 选中人设后自动带上 TA 绑定的音色（人设/音色各自异步加载，用 effect 兜底顺序）
   useEffect(() => {
@@ -95,7 +100,8 @@ export default function ReviewModal({ projectId, projectTitle, open, onClose, de
   const run = async () => {
     setPhase('loading'); setErr('');
     try {
-      const d = await api.post<ReviewResp>('/projects/' + projectId + '/review', { style: styleId, persona_id: personaId || undefined });
+      await beforeReview(chapterId || undefined);
+      const d = await api.post<ReviewResp>('/projects/' + projectId + '/review', { style: styleId, persona_id: personaId || undefined, chapter_id: chapterId || undefined });
       setReview(d.review);
       setReviewPersona(d.persona || null);
       setSaved(!!d.saved);
@@ -169,7 +175,13 @@ export default function ReviewModal({ projectId, projectTitle, open, onClose, de
 
           {phase === 'pick' && (
             <div className="space-y-4">
-              <p className="text-sm leading-6 text-ink/60">选一位「评者」，让 TA 用 TA 的方式读你的作品：</p>
+              <label className="block text-sm">审读范围
+                <select aria-label="审读范围" value={chapterId} onChange={e => setChapterId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-ink/10 bg-paper p-2">
+                  <option value="">全书</option>
+                  {chapters.map(ch => <option value={ch.id} key={ch.id}>{ch.title}</option>)}
+                </select>
+              </label>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {styles.map(st => (
                   <button key={st.id} onClick={() => setStyleId(st.id)}
@@ -272,6 +284,8 @@ export default function ReviewModal({ projectId, projectTitle, open, onClose, de
                 {visibleText}
                 {visibleChars < (review.paragraphs.join('\n\n').length + (review.quote ? review.quote.length + 3 : 0)) && <span className="ml-0.5 inline-block h-4 w-2 animate-pulse bg-accent/70 align-middle" />}
               </div>
+
+              <ReviewFindings findings={review.findings} coverage={review.coverage} onLocate={onLocate} />
 
               {/* 操作 */}
               <div className="mt-5 flex items-center gap-2">

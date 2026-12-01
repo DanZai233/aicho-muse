@@ -3,7 +3,7 @@ import { api, type Project, type WritingBrief, type Chapter } from '../lib/api';
 import { Button, Input, Modal } from './ui';
 
 type PlanNode = { title: string; summary: string };
-export type OutlineSource = { id: string; title: string; summary: string };
+export type OutlineSource = { id: string; title: string; summary: string; chapter_id?: string | null };
 export function OutlinePlanner({ project, onClose, onAdopted }: { project: Project; onClose: () => void; onAdopted: () => void }) {
   const [brief, setBrief] = useState<WritingBrief>(project.writing_brief || { purpose: project.theme || '', audience: project.target_audience || '', style: '', coverage: '', constraints: '' });
   const [count, setCount] = useState(10);
@@ -56,33 +56,72 @@ export function OutlinePlanner({ project, onClose, onAdopted }: { project: Proje
   </Modal>;
 }
 
-export function OutlineDraft({ node, onClose, onAdopted }: { node: OutlineSource; onClose: () => void; onAdopted: (chapter: Chapter) => void }) {
-  const [words, setWords] = useState(1200), [instructions, setInstructions] = useState('');
-  const [busy, setBusy] = useState(false), [error, setError] = useState('');
-  const [draft, setDraft] = useState<{ content: string; source: { title: string; summary: string }; draft_id: string } | null>(null);
+type ChapterDraft = {
+  content: string; source: { title: string; summary: string; chapter_id: string | null; revision: string | null };
+  draft_id: string; mode: 'section' | 'chapter'; section: string;
+};
+
+export function OutlineDraft({ node, chapter, prepare, onClose, onAdopted }: {
+  node: OutlineSource; chapter?: Chapter; prepare: (id: string) => Promise<void>;
+  onClose: () => void; onAdopted: (chapter: Chapter, candidate: boolean) => void;
+}) {
+  const [words, setWords] = useState(chapter?.content ? 600 : 1200);
+  const [mode, setMode] = useState<'section' | 'chapter'>(chapter?.content ? 'section' : 'chapter');
+  const [section, setSection] = useState('');
+  const [instructions, setInstructions] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [draft, setDraft] = useState<ChapterDraft | null>(null);
+
   async function generate() {
     setBusy(true); setError('');
-    try { setDraft(await api.post('/outline/' + node.id + '/draft', { word_count: words, instructions })); }
-    catch (e: any) { setError(e.message || '生成失败'); }
+    try {
+      if (node.chapter_id && chapter) await prepare(node.chapter_id);
+      setDraft(await api.post('/outline/' + node.id + '/draft', {
+        word_count: words, instructions, section: mode === 'section' ? section.trim() : undefined,
+      }));
+    } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
-  async function adopt() {
+
+  async function adopt(operation: 'save' | 'candidate' | 'append' | 'replace') {
     if (!draft) return;
     setBusy(true); setError('');
     try {
-      const d = await api.post<{ chapter: Chapter }>('/outline/' + node.id + '/draft/adopt', draft);
-      onAdopted(d.chapter); onClose();
-    } catch (e: any) { setError(e.message || '保存失败，预览已保留'); }
+      if (draft.source.chapter_id) await prepare(draft.source.chapter_id);
+      const d = await api.post<{ chapter: Chapter; candidate: boolean }>('/outline/' + node.id + '/draft/adopt', { ...draft, operation });
+      onAdopted(d.chapter, d.candidate); onClose();
+    } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
+
   return <Modal open onClose={() => { if (!busy) onClose(); }} title={'按大纲写正文 · ' + node.title}>
     <div className="space-y-4">
       <details><summary className="cursor-pointer text-sm text-accent">查看本章大纲</summary><p className="mt-2 whitespace-pre-wrap text-sm text-ink/65">{node.summary}</p></details>
-      <p className="text-xs text-ink/50">会结合全书大纲、写作约定、人物设定与前章结尾生成草稿。先预览，再保存为独立新章节。</p>
-      <label className="block text-sm">本章目标字数<select disabled={busy} aria-label="正文目标字数" value={words} onChange={e => setWords(Number(e.target.value))} className="ml-3 rounded-lg bg-paper px-3 py-2">{[600, 1200, 2000, 3000, 4000].map(n => <option key={n} value={n}>约 {n} 字</option>)}</select></label>
-      <Input disabled={busy} label="这章还有什么要求？（可选）" value={instructions} onChange={setInstructions} textarea rows={3} placeholder="例如：从一个下班后的场景开始，给出花钱少、不用开火的吃饭方案。" />
-      <Button onClick={generate} disabled={busy}>{busy ? '处理中…' : draft ? '重新生成正文' : '生成本章正文'}</Button>
-      {draft && <><Input disabled={busy} label="正文预览（可修改）" textarea rows={18} value={draft.content} onChange={content => setDraft(d => d && ({ ...d, content }))} /><Button onClick={adopt} disabled={busy || !draft.content.trim()}>保存为新章节并打开</Button></>}
+      {chapter && <p className="text-sm text-ink/60">关联章节 · {chapter.title}</p>}
+      {chapter?.content && <label className="block text-sm">写作范围
+        <select className="ml-2 rounded-lg bg-paper px-3 py-2" disabled={busy} value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
+          <option value="section">补写一小节</option><option value="chapter">重写整章草稿</option>
+        </select>
+      </label>}
+      {mode === 'section' && <Input disabled={busy} label="要补写的小节" value={section} onChange={setSection} placeholder="例如：电量只剩 10% 的晚餐方案" />}
+      <label className="block text-sm">目标字数<select disabled={busy} aria-label="正文目标字数" value={words} onChange={e => setWords(Number(e.target.value))} className="ml-3 rounded-lg bg-paper px-3 py-2">{[600, 1200, 2000, 3000, 4000].map(n => <option key={n} value={n}>约 {n} 字</option>)}</select></label>
+      <Input disabled={busy} label="补充要求（可选）" value={instructions} onChange={setInstructions} textarea rows={3} />
+      <Button onClick={generate} disabled={busy || (mode === 'section' && !section.trim())}>{busy ? '处理中…' : draft ? '重新生成' : '生成草稿'}</Button>
+      {draft && <>
+        <Input disabled={busy} label={draft.mode === 'section' ? '小节预览（可编辑）' : '正文预览（可编辑）'} textarea rows={14} value={draft.content} onChange={content => setDraft(d => d && ({ ...d, content }))} />
+        <div className="flex flex-wrap gap-2">
+          {!draft.source.chapter_id || !chapter?.content ? (
+            <Button onClick={() => adopt('save')} disabled={busy || !draft.content.trim()}>保存到本章并打开</Button>
+          ) : <>
+            <Button onClick={() => adopt('candidate')} disabled={busy || !draft.content.trim()}>保存为候选版本</Button>
+            {draft.mode === 'section'
+              ? <Button variant="subtle" onClick={() => adopt('append')} disabled={busy || !draft.content.trim()}>补到本章末尾</Button>
+              : <Button variant="subtle" onClick={() => { if (window.confirm('替换本章正文？当前正文会保留在版本历史里。')) adopt('replace'); }}
+                  disabled={busy || !draft.content.trim()}>替换本章正文</Button>}
+          </>}
+        </div>
+      </>}
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
     </div>
   </Modal>;

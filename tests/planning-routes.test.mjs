@@ -67,10 +67,30 @@ test('suggestions resolve real targets; planning asks first; drafts preview and 
   const drafted = await request('/outline/old/draft', { word_count: 600, instructions: '先说一句温柔的话' });
   assert.equal(drafted.status, 200); assert.equal(d.chapters.length, 1, 'draft generation must not write');
   assert.ok(calls.at(-1).messages[1].content.includes(brief.style));
-  const saved = await request('/outline/old/draft/adopt', drafted.data);
-  assert.equal(saved.status, 200); assert.notEqual(saved.data.chapter.id, 'original-chapter');
-  assert.equal(d.chapters[0].content, '不能覆盖的正文'); assert.equal(d.outline_nodes.find(x => x.id === 'old').chapter_id, 'original-chapter');
-  assert.equal((await request('/outline/old/draft/adopt', drafted.data)).data.duplicate, true);
+  const saved = await request('/outline/old/draft/adopt', { ...drafted.data, operation: 'candidate' });
+  assert.equal(saved.status, 200); assert.equal(saved.data.chapter.id, 'original-chapter');
+  assert.equal(saved.data.candidate, true);
+  assert.equal(d.chapters[0].content, '不能覆盖的正文');
+  assert.equal(d.snapshots.find(s => s.kind === 'candidate').content, drafted.data.content);
+  assert.equal((await request('/outline/old/draft/adopt', { ...drafted.data, operation: 'candidate' })).data.duplicate, true);
+
+  const section = await request('/outline/old/draft', { section: '下班后怎么休息' });
+  assert.equal(section.status, 200);
+  assert.match(calls.at(-1).messages[1].content, /不能覆盖的正文/);
+  const appended = await request('/outline/old/draft/adopt', { ...section.data, operation: 'append' });
+  assert.equal(appended.data.chapter.id, 'original-chapter');
+  assert.equal(d.chapters[0].content, '不能覆盖的正文\n\n' + section.data.content);
+  assert.equal((await request('/outline/old/draft/adopt', { ...section.data, operation: 'append' })).data.duplicate, true);
+  assert.equal(d.chapters.length, 1, 'repeated drafts must not add chapters');
+
+  const id = adopted.data.nodes[0].id;
+  const first = await request('/outline/' + id + '/draft', {});
+  const second = await request('/outline/' + id + '/draft', {});
+  const created = await request('/outline/' + id + '/draft/adopt', first.data);
+  assert.equal(created.status, 200);
+  assert.equal(d.outline_nodes.find(x => x.id === id).chapter_id, created.data.chapter.id);
+  assert.equal((await request('/outline/' + id + '/draft/adopt', second.data)).status, 409);
+  assert.equal(d.chapters.length, 2);
   const stale = await request('/outline/old/draft', {});
   d.outline_nodes.find(x => x.id === 'old').summary = '此时大纲被修改';
   assert.equal((await request('/outline/old/draft/adopt', stale.data)).status, 409);
